@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import multiprocessing
 import os
 import statistics
 import time
@@ -18,8 +19,9 @@ from pdfdoc import __version__
 from pdfdoc._raw import RawBlock, RawPage
 from pdfdoc.classify import classify_page, mark_running_headers, reading_order
 from pdfdoc.config import PipelineConfig
-from pdfdoc.errors import PdfDocError, PdfOpenError, TesseractNotAvailableError
-from pdfdoc.models import Block, BlockType, Document, PageInfo, PageSource
+from pdfdoc.errors import OcrEngineNotAvailableError, PdfDocError, PdfOpenError
+from pdfdoc.models import Block, BlockSource, BlockType, Document, PageInfo, PageSource
+from pdfdoc.ocr.cells import normalize_table_numbers
 from pdfdoc.text_layer import assess_page, extract_text_layer_page
 from pdfdoc.text_utils import detect_language
 
@@ -46,16 +48,31 @@ def json_path_for(pdf_path: PathLike, config: Optional[PipelineConfig] = None) -
     return folder / f"{p.stem}{cfg.json_suffix}"
 
 
-def _load_cached(json_path: Path, file_hash: str) -> Optional[Document]:
+def pipeline_version(cfg: PipelineConfig) -> str:
+    """Версия в JSON: у PaddleOCR-движка с суффиксом, чтобы кэш не путал движки."""
+    return __version__ if cfg.ocr_engine == "tesseract" else f"{__version__}+{cfg.ocr_engine}"
+
+
+def _load_cached(json_path: Path, file_hash: str, cfg: PipelineConfig) -> Optional[Document]:
     if not json_path.exists():
         return None
     try:
         doc = Document.load(json_path)
     except Exception:  # noqa: BLE001 — битый/чужой JSON: просто перерабатываем
         return None
-    if doc.file_hash == file_hash and doc.pipeline_version == __version__:
+    if doc.file_hash == file_hash and doc.pipeline_version == pipeline_version(cfg):
         return doc
     return None
+
+
+def _make_engine(cfg: PipelineConfig):
+    if cfg.ocr_engine == "paddle":
+        from pdfdoc.ocr.paddle_engine import PaddleEngine
+
+        return PaddleEngine(cfg)
+    from pdfdoc.ocr.engine import Tesseract
+
+    return Tesseract(cfg)
 
 
 # ---------------------------------------------------------------- сборка документа
@@ -153,12 +170,15 @@ def _process_page(
             f"page {pno}: invisible text layer looks like Cyrillic misread as Latin, OCR used"
         )
     if "engine" not in engine_box:
-        from pdfdoc.ocr.engine import Tesseract
+        engine_box["engine"] = _make_engine(cfg)
+    if cfg.ocr_engine == "paddle":
+        from pdfdoc.ocr.paddle_page import ocr_page_paddle
 
-        engine_box["engine"] = Tesseract(cfg)
-    from pdfdoc.ocr.page import ocr_page
+        res = ocr_page_paddle(page, cfg, engine_box["engine"])
+    else:
+        from pdfdoc.ocr.page import ocr_page
 
-    res = ocr_page(page, cfg, engine_box["engine"], pool)
+        res = ocr_page(page, cfg, engine_box["engine"], pool)
     rp.source = PageSource.OCR
     rp.blocks = res.blocks
     rp.body_size = res.body_size
@@ -179,6 +199,11 @@ def _build_document(
     cfg: PipelineConfig,
     extra_warnings: list[str],
 ) -> Document:
+    if cfg.ocr_engine == "paddle":
+        normalize_table_numbers(
+            [b.table.cells for rp in raw_pages for b in rp.blocks
+             if b.table is not None and b.source == BlockSource.TABLE_OCR]
+        )
     for rp in raw_pages:
         classify_page(rp)
     mark_running_headers(raw_pages)
@@ -222,7 +247,7 @@ def _build_document(
         file_name=file_name,
         file_hash=file_hash,
         total_pages=total_pages,
-        pipeline_version=__version__,
+        pipeline_version=pipeline_version(cfg),
         processing_time_ms=int((time.perf_counter() - t0) * 1000),
         warnings=warnings,
         blocks=blocks,
@@ -269,7 +294,7 @@ def process_bytes(
                 page = pdf[pno - 1]
                 try:
                     raw_pages.append(_process_page(page, cfg, engine_box, pool))
-                except TesseractNotAvailableError:
+                except OcrEngineNotAvailableError:
                     raise
                 except Exception as exc:  # noqa: BLE001 — страница не ломает документ
                     log.exception("%s: page %s failed", file_name, pno)
@@ -309,7 +334,7 @@ def _process_pdf(path: PathLike, cfg: PipelineConfig, save: Optional[bool]) -> t
     do_save = cfg.save_json if save is None else save
     out = json_path_for(path, cfg)
     if do_save and cfg.skip_existing:
-        cached = _load_cached(out, file_sha256(data))
+        cached = _load_cached(out, file_sha256(data), cfg)
         if cached is not None:
             log.info("%s: already processed, %s", path.name, out)
             return cached, True
@@ -381,7 +406,8 @@ def process_folder(
 ) -> BatchReport:
     """Обработать все PDF в папке (или список файлов), JSON — рядом с каждым PDF.
 
-    workers — число процессов (по умолчанию: число ядер, но не больше файлов).
+    workers — число процессов (по умолчанию: число ядер, но не больше файлов;
+    для ocr_engine="paddle" — 2: каждый процесс держит свои модели на GPU).
     Внутри процесса Tesseract вызывается в 1 поток, чтобы не было переподписки ядер.
     Ошибка в одном файле не останавливает пачку: она попадёт в отчёт.
 
@@ -397,7 +423,8 @@ def process_folder(
     report = BatchReport(total=len(files))
     if not files:
         return report
-    n = workers or os.cpu_count() or 1
+    paddle = cfg.ocr_engine == "paddle"
+    n = workers or (2 if paddle else os.cpu_count()) or 1
     n = max(1, min(n, len(files)))
     cfg_dict = cfg.model_dump()
     cfg_dict["save_json"] = True
@@ -409,7 +436,9 @@ def process_folder(
         for f in files:
             results.append(_worker(str(f), cfg_dict))
     else:
-        with ProcessPoolExecutor(max_workers=n) as ex:
+        # CUDA не переживает fork: для Paddle процессы запускаются заново (spawn)
+        ctx = multiprocessing.get_context("spawn") if paddle else None
+        with ProcessPoolExecutor(max_workers=n, mp_context=ctx) as ex:
             futs = {ex.submit(_worker, str(f), cfg_dict): f for f in files}
             for fut in as_completed(futs):
                 results.append(fut.result())

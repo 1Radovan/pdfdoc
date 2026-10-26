@@ -22,6 +22,8 @@ _LAT2CYR = str.maketrans(
         "a": "а", "c": "с", "e": "е", "o": "о", "p": "р", "x": "х", "y": "у",
     }
 )
+GREEK_TWINS = "ΑΒΕΗΚΜΟΡΤΧΥαεκοπρτυχ"
+_GREEK2CYR = str.maketrans(GREEK_TWINS, "АВЕНКМОРТХУаекопртух")
 
 
 def clean_line(text: str) -> str:
@@ -72,30 +74,64 @@ def starts_list_item(line: str) -> bool:
     return bool(_LIST_ITEM_RE.match(line))
 
 
-def fix_homoglyphs(text: str) -> str:
+_DIGIT_LETTER_RE = re.compile(r"(?<=[а-яёaceopxy])[60](?=[а-яёaceopxy])")
+
+
+def _fix_word_digits(w: str) -> str:
+    """«Тру6а», «Tpy6a» → «Труба»: 6/0 между строчными буквами русского слова
+    (все латинские буквы — двойники кириллицы) — это «б»/«о». Марки и коды
+    («Ст3сп», «09Г2С») не трогаются: цифра там не между строчными или другая."""
+    letters = [ch for ch in w if ch.isalpha()]
+    if len(letters) < 3 or not _DIGIT_LETTER_RE.search(w):
+        return w
+    if _LAT_RE.search("".join(letters).translate(_LAT2CYR)) or not all(
+        _CYR_RE.match(ch) or ch in "ABCEHKMOPTXYaceopxy" for ch in letters
+    ):
+        return w
+    return _DIGIT_LETTER_RE.sub(lambda m: "б" if m.group(0) == "6" else "о", w)
+
+
+def fix_homoglyphs(text: str, whole_words: bool = False) -> str:
     """Латинские двойники → кириллица в словах, где кириллицы больше половины букв.
 
     «Cтанoк» (C и o латинские) → «Станок». Слова на латинице («LLC», «ISO»)
     и смешанные коды («A-100») не трогаются, если кириллицы в них меньше латиницы.
+
+    whole_words — текст из русского документа: греческие двойники («π/π») →
+    кириллица, и слово любой длины целиком из латинских двойников («Hacoc» →
+    «Насос») переводится и в строке без кириллицы, если в ней нет латинских
+    букв без двойника. Нейросетевой OCR уверенно читает так целые русские слова,
+    а английский текст из одних двойников в русском документе почти не встречается.
     """
-    if not text or not _LAT_RE.search(text) or not _CYR_RE.search(text):
+    if not text:
+        return text
+    if whole_words:
+        text = text.translate(_GREEK2CYR)
+    if whole_words:
+        if not (_LAT_RE.search(text) or _DIGIT_LETTER_RE.search(text)):
+            return text
+    elif not _LAT_RE.search(text) or not _CYR_RE.search(text):
         return text
     out_lines = []
     for line in text.split("\n"):
         cyr_l = len(_CYR_RE.findall(line))
         lat_l = len(_LAT_RE.findall(line))
         line_is_ru = cyr_l and cyr_l >= 0.7 * (cyr_l + lat_l)
+        if whole_words and not line_is_ru:
+            line_is_ru = not _LAT_RE.search(line.translate(_LAT2CYR))
 
         def _fix(m: re.Match) -> str:
             w = m.group(0)
+            if whole_words and line_is_ru:
+                w = _fix_word_digits(w)
             cyr = len(_CYR_RE.findall(w))
             lat = len(_LAT_RE.findall(w))
-            if cyr and lat and cyr >= lat:
+            if cyr and lat and (cyr >= lat or whole_words and not _LAT_RE.search(w.translate(_LAT2CYR))):
                 return w.translate(_LAT2CYR)
             # инициалы и короткие слова («A.B.» → «А.В.») в русской строке,
             # если все латинские буквы имеют кириллического двойника
-            if line_is_ru and not cyr and 0 < lat <= 3 and w.isalpha() and w.translate(_LAT2CYR) != w \
-                    and not _LAT_RE.search(w.translate(_LAT2CYR)):
+            if line_is_ru and not cyr and 0 < lat and (lat <= 3 or whole_words) and w.isalpha() \
+                    and w.translate(_LAT2CYR) != w and not _LAT_RE.search(w.translate(_LAT2CYR)):
                 return w.translate(_LAT2CYR)
             return w
 
@@ -126,6 +162,75 @@ def fix_ocr_confusions(text: str) -> str:
     if "[1" in t and _CYR_RE.search(t):
         t = _BRACKET_P_RE.sub(lambda m: "П" + m.group(1), t)
     return t
+
+
+_NUMERO_RE = re.compile(r"№[º°oо](?![А-Яа-яЁёA-Za-z])")
+_SPACE_PAREN_RE = re.compile(r"(?<=[А-Яа-яЁё])\((?=[А-Яа-яЁё])")
+_SPACE_QUOTE_RE = re.compile(r"(?<=[А-Яа-яЁё0-9])«|»(?=[А-Яа-яЁё0-9])")
+_SPACE_AFTER_RE = re.compile(r"(?<=[А-Яа-яЁё)])([,;)])(?=[А-Яа-яЁё])|(?<=\d),(?=[А-Яа-яЁё]{2})")
+
+
+def fix_spacing(text: str) -> str:
+    """Пробелы, которые нейросетевой OCR теряет (узкий пробел скана), и «№º» → «№».
+
+    «Цена(руб.)» → «Цена (руб.)», «пункт 2,кг» → «пункт 2, кг»,
+    «шт,кг» → «шт, кг», «ООО«Ромашка»» →
+    «ООО «Ромашка»». Числа («1,5») не трогаются.
+    """
+    if not text:
+        return text
+    t = _NUMERO_RE.sub("№", text)
+    t = _SPACE_PAREN_RE.sub(" (", t)
+    t = _SPACE_QUOTE_RE.sub(lambda m: " «" if m.group(0) == "«" else "» ", t)
+    t = _SPACE_AFTER_RE.sub(lambda m: (m.group(1) or ",") + " ", t)
+    return t
+
+
+# строчные кириллические буквы, которые в большинстве шрифтов — уменьшенные
+# прописные: по одной вырезке строки нейросеть путает их регистр («ПОставкА»)
+_SMALLCAPS_UPPER = frozenset("ВГДЖЗИЙКЛМНОПСТХЦЧШЩЪЫЬЭЮЯ")
+_CYR_WORD_RE = re.compile(r"[А-Яа-яЁё]{4,}")
+_UNIT_CASE_RE = re.compile(r"Вт|ВА")  # кВт, МВт·ч, кВА
+
+
+def fix_case_noise(text: str) -> str:
+    """Случайные прописные внутри строчного слова → строчные:
+    «длиНа» → «длина», «вагОн» → «вагон», «ПОставка» → «Поставка».
+
+    Меняются только буквы, у которых строчная и прописная различаются лишь
+    размером (о/О, н/Н, …). Шум — прописная после строчной; начальные две
+    прописные — только если дальше не меньше трёх строчных или есть такой шум.
+    Аббревиатуры («ООО», «ГОСТа»), составные названия («ТехноПарк») и
+    потерянный пробел («кДоговору») не трогаются: прописная, за которой идут
+    две строчные, считается началом слова.
+    """
+    if not text:
+        return text
+
+    def _fix(m: re.Match) -> str:
+        w = m.group(0)
+        first_low = next((i for i, ch in enumerate(w) if ch.islower()), None)
+        if first_low is None or _UNIT_CASE_RE.search(w):
+            return w
+        late = [i for i in range(first_low + 1, len(w)) if w[i].isupper()]
+        if any(w[i] not in _SMALLCAPS_UPPER for i in late):
+            return w
+        if any(
+            w[i - 1].islower() and w[i + 1 : i + 3].islower() and len(w[i + 1 : i + 3]) == 2 for i in late
+        ):
+            return w
+        fix = list(late)
+        n_low = sum(ch.islower() for ch in w)
+        if first_low == 2 and w[1] in _SMALLCAPS_UPPER and (late or n_low >= 3):
+            fix.append(1)
+        if not fix:
+            return w
+        chars = list(w)
+        for i in fix:
+            chars[i] = chars[i].lower()
+        return "".join(chars)
+
+    return _CYR_WORD_RE.sub(_fix, text)
 
 
 _MONEY_RE = re.compile(r"(?<![\d.,])(\d{1,3})((?:(?:[.,] ?| )\d{3})+)([.,])(\d{2})(?![\d.,])")

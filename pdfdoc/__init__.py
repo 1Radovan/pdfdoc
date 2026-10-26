@@ -9,10 +9,16 @@
     same = Document.model_validate_json(json_str)  # загрузка в другом месте приложения
 """
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 
 from pdfdoc.config import PipelineConfig  # noqa: E402
-from pdfdoc.errors import PdfDocError, PdfOpenError, TesseractNotAvailableError  # noqa: E402
+from pdfdoc.errors import (  # noqa: E402
+    OcrEngineNotAvailableError,
+    PaddleNotAvailableError,
+    PdfDocError,
+    PdfOpenError,
+    TesseractNotAvailableError,
+)
 from pdfdoc.models import (  # noqa: E402
     SCHEMA_VERSION,
     Block,
@@ -44,8 +50,10 @@ __all__ = [
     "CellSpan",
     "Document",
     "FileResult",
+    "OcrEngineNotAvailableError",
     "PageInfo",
     "PageSource",
+    "PaddleNotAvailableError",
     "PdfDocError",
     "PdfOpenError",
     "PipelineConfig",

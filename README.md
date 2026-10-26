@@ -11,6 +11,16 @@ pip install -r requirements.txt
 pip install -e /путь/к/pdfdoc        # чтобы `import pdfdoc` работал из любого проекта
 ```
 
+Для движка PaddleOCR (необязательно, Tesseract тогда не нужен; проверено на Python 3.13,
+CUDA 12.9, paddlepaddle-gpu 3.4.0, paddleocr 3.7.0):
+
+```bash
+pip install paddlepaddle-gpu==3.4.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/   # или paddlepaddle для CPU
+pip install -e "/путь/к/pdfdoc[paddle]"   # paddleocr + pymorphy3 (словарная правка, необязательна)
+```
+
+Модели (~200 МБ) скачиваются при первом запуске в `~/.paddlex/official_models`.
+
 ## Что импортировать
 
 Всё импортируется из пакета `pdfdoc` (`pdfdoc/__init__.py` реэкспортирует функции из файлов ниже):
@@ -20,7 +30,7 @@ pip install -e /путь/к/pdfdoc        # чтобы `import pdfdoc` рабо�
 | `pdfdoc/pipeline.py` | `process_pdf`, `process_bytes`, `process_folder` | функции обработки, возвращают `doc` |
 | `pdfdoc/config.py` | `PipelineConfig` | настройки (папка для JSON, DPI, язык OCR, …) |
 | `pdfdoc/models.py` | `Document`, `Block`, `BlockType` | результат и работа с ним |
-| `pdfdoc/errors.py` | `PdfDocError`, `PdfOpenError`, `TesseractNotAvailableError` | исключения |
+| `pdfdoc/errors.py` | `PdfDocError`, `PdfOpenError`, `OcrEngineNotAvailableError` (`TesseractNotAvailableError`, `PaddleNotAvailableError`) | исключения |
 
 ```python
 from pdfdoc import process_pdf, process_bytes, process_folder, PipelineConfig, Document, PdfDocError
@@ -38,6 +48,20 @@ doc = process_pdf("docs/file.pdf", PipelineConfig(output_dir="out")) # JSON в �
 
 Повторный вызов на том же файле берёт готовый JSON (если совпадают хеш файла и версия пайплайна).
 Пересчитать заново: `PipelineConfig(skip_existing=False)`.
+
+## OCR сканов через PaddleOCR
+
+Формат результата тот же, меняется только распознавание сканов (строки текста и ячейки таблиц).
+Поиск таблиц, поворот, выравнивание и классификация блоков общие с Tesseract.
+
+```python
+cfg = PipelineConfig(ocr_engine="paddle")                       # GPU 0, если есть, иначе CPU
+cfg = PipelineConfig(ocr_engine="paddle", paddle_device="gpu:1")
+doc = process_pdf("docs/scan.pdf", cfg)
+```
+
+То же через окружение для `PipelineConfig.from_env()`: `PDFDOC_OCR_ENGINE=paddle`, `PDFDOC_PADDLE_DEVICE=gpu:1`.
+Остальные параметры `paddle_*` (модели, пороги детекции, словарная правка) описаны в `pdfdoc/config.py`.
 
 ## Работа с `doc`
 
@@ -88,12 +112,12 @@ if __name__ == "__main__":
 ## Ошибки
 
 ```python
-from pdfdoc import process_pdf, PdfOpenError, TesseractNotAvailableError
+from pdfdoc import process_pdf, PdfOpenError, OcrEngineNotAvailableError
 
 try:
     doc = process_pdf(path)
 except PdfOpenError:                 # битый / зашифрованный / не PDF
     ...
-except TesseractNotAvailableError:   # для скана не найден Tesseract или язык rus
+except OcrEngineNotAvailableError:   # для скана нет Tesseract (или языка rus) / PaddleOCR
     ...
 ```

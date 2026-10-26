@@ -311,6 +311,87 @@ def regroup_thousands(cells: list[CellData]) -> int:
     return fixed
 
 
+DECIMAL_RE = re.compile(r"-?\d{1,3}(?: \d{3})*([.,])\d{2}|-?\d+([.,])\d{2}")
+
+
+def unify_decimal_separators(cells: list[CellData]) -> int:
+    """Десятичный разделитель — как у большинства сумм в колонке.
+
+    Нейросетевой OCR на одном скане читает «12,50» то как «12,50», то как
+    «12.50». Если в колонке не меньше двух третей сумм (и хотя бы две) с одним
+    разделителем, остальные приводятся к нему; если в колонке перевеса нет —
+    к разделителю, которого больше во всей таблице (не меньше 55 %). Числа с двумя
+    разными разделителями («1.234,00») не трогаются. Возвращает число
+    исправленных ячеек.
+    """
+    cols: dict[int, list[tuple[CellData, str]]] = {}
+    for c in cells:
+        if c.colspan != 1 or not c.text:
+            continue
+        m = DECIMAL_RE.fullmatch(c.text)
+        if m:
+            cols.setdefault(c.col, []).append((c, m.group(1) or m.group(2)))
+
+    def _major(items: list[tuple[CellData, str]], share: float) -> Optional[str]:
+        commas = sum(1 for _, s in items if s == ",")
+        dots = len(items) - commas
+        top = max(commas, dots)
+        if top < 2 or top < share * len(items) or commas == dots:
+            return None
+        return "," if commas > dots else "."
+
+    table_major = _major([it for items in cols.values() for it in items], 0.55)
+    fixed = 0
+    for items in cols.values():
+        major = _major(items, 2 / 3) or table_major
+        if major is None:
+            continue
+        for c, s in items:
+            if s != major:
+                c.text = c.text[:-3] + major + c.text[-2:]
+                fixed += 1
+    return fixed
+
+
+def normalize_table_numbers(tables: list[list[CellData]], min_values: int = 6) -> int:
+    """Единая запись сумм в распознанных таблицах документа: десятичный
+    разделитель и пробелы между тысячами — как у не меньше двух третей сумм всех
+    таблиц (и хотя бы min_values). Целые колонки или страницы с другой записью —
+    систематическая ошибка OCR на этом скане, а не стиль документа. Возвращает
+    число исправленных ячеек.
+    """
+    cells = [c for t in tables for c in t if c.colspan == 1 and c.text]
+    fixed = 0
+
+    decimals = []
+    for c in cells:
+        m = DECIMAL_RE.fullmatch(c.text)
+        if m:
+            decimals.append((c, m.group(1) or m.group(2)))
+    commas = sum(1 for _, s in decimals if s == ",")
+    dots = len(decimals) - commas
+    if max(commas, dots) >= max(min_values, 2 * len(decimals) / 3):
+        major = "," if commas > dots else "."
+        for c, s in decimals:
+            if s != major:
+                c.text = c.text[:-3] + major + c.text[-2:]
+                fixed += 1
+
+    big = []
+    for c in cells:
+        m = UNGROUPED_RE.fullmatch(c.text)
+        if m and len(m.group(2).replace(" ", "")) >= 4:
+            big.append(c)
+    grouped = sum(1 for c in big if GROUPED_RE.fullmatch(c.text))
+    if grouped >= max(min_values, 2 * len(big) / 3):
+        for c in big:
+            new = UNGROUPED_RE.sub(_group_thousands, c.text)
+            if new != c.text:
+                c.text = new
+                fixed += 1
+    return fixed
+
+
 def fix_bar_ones(cells: list[CellData]) -> int:
     """В колонках, где почти всё — числа, «палочки» («|», «I», «]», …) → «1».
 

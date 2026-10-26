@@ -75,6 +75,11 @@ class PipelineConfig(BaseModel):
     warn_empty_cells: bool = Field(True, description="Предупреждать о пустых ячейках в колонках")
 
     # --- OCR ---
+    ocr_engine: Literal["tesseract", "paddle"] = Field(
+        "tesseract",
+        description="Движок OCR сканов: 'tesseract' или 'paddle' (PaddleOCR: детекция и "
+        "распознавание строк нейросетями PP-OCR, нужен пакет paddleocr)",
+    )
     ocr_lang: str = Field("rus+eng", description="Языки Tesseract")
     dpi: int = Field(300, ge=150, le=600, description="Разрешение растеризации для OCR")
     tesseract_cmd: Optional[str] = Field(None, description="Путь к tesseract; None — из PATH")
@@ -102,6 +107,69 @@ class PipelineConfig(BaseModel):
         "более уверенный вариант",
     )
 
+    # --- PaddleOCR (ocr_engine="paddle") ---
+    paddle_device: Optional[str] = Field(
+        None, description="Устройство: 'gpu', 'gpu:1', 'cpu'; None — GPU 0, если есть, иначе CPU"
+    )
+    paddle_det_model: str = Field(
+        "PP-OCRv5_server_det",
+        description="Модель детекции строк (не зависит от языка): PP-OCRv5_server_det, "
+        "PP-OCRv6_medium_det, PP-OCRv5_mobile_det, …",
+    )
+    paddle_rec_model: str = Field(
+        "eslav_PP-OCRv5_mobile_rec",
+        description="Модель распознавания строк: eslav_PP-OCRv5_mobile_rec (русский, "
+        "украинский, белорусский + английский) или cyrillic_PP-OCRv5_mobile_rec",
+    )
+    paddle_rec_model_second: Optional[str] = Field(
+        "cyrillic_PP-OCRv5_mobile_rec",
+        description="Вторая модель распознавания: перечитывает строки, где первая поставила "
+        "латинские/греческие буквы в русском документе («ABTOMaT», «N 123»); None — не использовать",
+    )
+    paddle_orientation_model: str = Field(
+        "PP-LCNet_x1_0_doc_ori", description="Классификатор поворота страницы 0/90/180/270"
+    )
+    paddle_det_thresh: float = Field(0.3, description="Порог пикселя карты текста (DB thresh)")
+    paddle_det_box_thresh: float = Field(
+        0.6, description="Порог средней уверенности рамки строки (DB box_thresh)"
+    )
+    paddle_det_unclip_ratio: float = Field(1.5, description="Расширение рамки строки (DB unclip_ratio)")
+    paddle_det_max_side: int = Field(
+        4000, description="Наибольшая сторона изображения для детекции, px (больше — уменьшается)"
+    )
+    paddle_det_fallback_side: int = Field(
+        1600, ge=320,
+        description="Если рамки строк покрыли меньше 60% чернил, детекция повторяется на копии "
+        "с длинной стороной не больше стольких пикселей (берётся вариант с лучшим покрытием)",
+    )
+    paddle_rec_batch_size: int = Field(64, ge=1, description="Строк в одном батче распознавания")
+    paddle_rec_max_ratio: float = Field(
+        55.0, ge=10.0, le=66.0,
+        description="Строки длиннее стольких высот читаются кусками: шире ~66 высот paddlex "
+        "сжимает строку по горизонтали, и буквы и пробелы теряются",
+    )
+    paddle_lexicon: bool = Field(
+        True,
+        description="В русском тексте исправлять незнакомое словарю слово на словарное, если "
+        "заменяемые буквы (не больше двух) модель сама считала вторыми по вероятности. "
+        "Нужен pymorphy3 (без него шаг пропускается)",
+    )
+    paddle_space_fix: bool = Field(
+        True,
+        description="Вставлять пробел, потерянный распознавателем, если на изображении между "
+        "буквами промежуток шириной с межсловный",
+    )
+    paddle_script_decoding: bool = Field(
+        True,
+        description="В русских таблицах и страницах выбирать кириллицу там, где модель поставила "
+        "латинскую/греческую букву (по вероятностям модели, а не по словарю)",
+    )
+    paddle_orientation_min_conf: float = Field(
+        0.95,
+        description="Уверенность классификатора поворота, с которой поворот принимается без "
+        "пробного распознавания",
+    )
+
     # --- качество ---
     low_confidence_threshold: float = Field(
         0.7, description="Блоки ниже этой уверенности попадают в warnings"
@@ -112,7 +180,8 @@ class PipelineConfig(BaseModel):
         """Конфиг с учётом переменных окружения PDFDOC_* (явные overrides важнее).
 
         PDFDOC_DPI, PDFDOC_OCR_LANG, PDFDOC_OCR_THREADS, PDFDOC_FORCE_OCR,
-        PDFDOC_OUTPUT_DIR, TESSERACT_CMD, TESSDATA_PREFIX.
+        PDFDOC_OUTPUT_DIR, PDFDOC_OCR_ENGINE, PDFDOC_PADDLE_DEVICE, TESSERACT_CMD,
+        TESSDATA_PREFIX.
         """
         env: dict = {}
         if v := os.environ.get("PDFDOC_DPI"):
@@ -125,6 +194,10 @@ class PipelineConfig(BaseModel):
             env["force_ocr"] = v.strip().lower() in {"1", "true", "yes"}
         if v := os.environ.get("PDFDOC_OUTPUT_DIR"):
             env["output_dir"] = v
+        if v := os.environ.get("PDFDOC_OCR_ENGINE"):
+            env["ocr_engine"] = v.strip().lower()
+        if v := os.environ.get("PDFDOC_PADDLE_DEVICE"):
+            env["paddle_device"] = v
         if v := os.environ.get("TESSERACT_CMD"):
             env["tesseract_cmd"] = v
         if v := os.environ.get("TESSDATA_PREFIX"):
