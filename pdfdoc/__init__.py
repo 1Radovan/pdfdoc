@@ -18,6 +18,7 @@ from pdfdoc.errors import (  # noqa: E402
     PdfDocError,
     PdfOpenError,
     TesseractNotAvailableError,
+    VlmNotAvailableError,
 )
 from pdfdoc.models import (  # noqa: E402
     SCHEMA_VERSION,
@@ -58,6 +59,7 @@ __all__ = [
     "PdfOpenError",
     "PipelineConfig",
     "TesseractNotAvailableError",
+    "VlmNotAvailableError",
     "find_pdfs",
     "iter_blocks",
     "json_path_for",

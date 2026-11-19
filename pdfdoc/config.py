@@ -75,10 +75,11 @@ class PipelineConfig(BaseModel):
     warn_empty_cells: bool = Field(True, description="Предупреждать о пустых ячейках в колонках")
 
     # --- OCR ---
-    ocr_engine: Literal["tesseract", "paddle"] = Field(
+    ocr_engine: Literal["tesseract", "paddle", "vlm"] = Field(
         "tesseract",
-        description="Движок OCR сканов: 'tesseract' или 'paddle' (PaddleOCR: детекция и "
-        "распознавание строк нейросетями PP-OCR, нужен пакет paddleocr)",
+        description="Движок OCR сканов: 'tesseract', 'paddle' (PaddleOCR: детекция и "
+        "распознавание строк нейросетями PP-OCR, нужен пакет paddleocr) или 'vlm' "
+        "(мультимодальная LLM через OpenAI-совместимый API, см. vlm_*)",
     )
     ocr_lang: str = Field("rus+eng", description="Языки Tesseract")
     dpi: int = Field(300, ge=150, le=600, description="Разрешение растеризации для OCR")
@@ -170,6 +171,33 @@ class PipelineConfig(BaseModel):
         "пробного распознавания",
     )
 
+    # --- мультимодальная LLM (ocr_engine="vlm") ---
+    vlm_base_url: Optional[str] = Field(
+        None, description="OpenAI-совместимый API модели, например http://host:8000/v1"
+    )
+    vlm_model: Optional[str] = Field(None, description="Имя модели; None — первая из /v1/models")
+    vlm_api_key: Optional[str] = Field(None, repr=False, description="Ключ (Authorization: Bearer)")
+    vlm_concurrency: int = Field(16, ge=1, description="Параллельных запросов к модели в одном процессе")
+    vlm_timeout_s: float = Field(120.0, gt=0, description="Таймаут одного запроса, секунд")
+    vlm_retries: int = Field(3, ge=0, description="Повторов при 5xx, 429, таймауте и обрыве ответа")
+    vlm_max_rps: float = Field(
+        0.0, ge=0, description="Не больше стольких запросов в секунду на процесс; 0 — без ограничения"
+    )
+    vlm_server_wait_s: float = Field(
+        600.0, ge=0,
+        description="Сколько ждать сервер, переставший принимать соединения (перезапуск), "
+        "прежде чем документ завершится ошибкой VlmNotAvailableError",
+    )
+    vlm_max_tokens: int = Field(
+        2048, ge=16, description="Потолок длины ответа (для мелкой вырезки он ниже, по её размеру)"
+    )
+    vlm_enable_thinking: bool = Field(
+        False, description="Рассуждения модели (chat_template_kwargs.enable_thinking); для OCR не нужны"
+    )
+    vlm_use_env_proxy: bool = Field(
+        False, description="Ходить к модели через http(s)_proxy из окружения"
+    )
+
     # --- качество ---
     low_confidence_threshold: float = Field(
         0.7, description="Блоки ниже этой уверенности попадают в warnings"
@@ -180,8 +208,8 @@ class PipelineConfig(BaseModel):
         """Конфиг с учётом переменных окружения PDFDOC_* (явные overrides важнее).
 
         PDFDOC_DPI, PDFDOC_OCR_LANG, PDFDOC_OCR_THREADS, PDFDOC_FORCE_OCR,
-        PDFDOC_OUTPUT_DIR, PDFDOC_OCR_ENGINE, PDFDOC_PADDLE_DEVICE, TESSERACT_CMD,
-        TESSDATA_PREFIX.
+        PDFDOC_OUTPUT_DIR, PDFDOC_OCR_ENGINE, PDFDOC_PADDLE_DEVICE, PDFDOC_VLM_BASE_URL,
+        PDFDOC_VLM_MODEL, PDFDOC_VLM_API_KEY, TESSERACT_CMD, TESSDATA_PREFIX.
         """
         env: dict = {}
         if v := os.environ.get("PDFDOC_DPI"):
@@ -198,6 +226,12 @@ class PipelineConfig(BaseModel):
             env["ocr_engine"] = v.strip().lower()
         if v := os.environ.get("PDFDOC_PADDLE_DEVICE"):
             env["paddle_device"] = v
+        if v := os.environ.get("PDFDOC_VLM_BASE_URL"):
+            env["vlm_base_url"] = v
+        if v := os.environ.get("PDFDOC_VLM_MODEL"):
+            env["vlm_model"] = v
+        if v := os.environ.get("PDFDOC_VLM_API_KEY"):
+            env["vlm_api_key"] = v
         if v := os.environ.get("TESSERACT_CMD"):
             env["tesseract_cmd"] = v
         if v := os.environ.get("TESSDATA_PREFIX"):

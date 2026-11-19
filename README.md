@@ -30,7 +30,7 @@ pip install -e "/путь/к/pdfdoc[paddle]"   # paddleocr + pymorphy3 (слов
 | `pdfdoc/pipeline.py` | `process_pdf`, `process_bytes`, `process_folder` | функции обработки, возвращают `doc` |
 | `pdfdoc/config.py` | `PipelineConfig` | настройки (папка для JSON, DPI, язык OCR, …) |
 | `pdfdoc/models.py` | `Document`, `Block`, `BlockType` | результат и работа с ним |
-| `pdfdoc/errors.py` | `PdfDocError`, `PdfOpenError`, `OcrEngineNotAvailableError` (`TesseractNotAvailableError`, `PaddleNotAvailableError`) | исключения |
+| `pdfdoc/errors.py` | `PdfDocError`, `PdfOpenError`, `OcrEngineNotAvailableError` (`TesseractNotAvailableError`, `PaddleNotAvailableError`, `VlmNotAvailableError`) | исключения |
 
 ```python
 from pdfdoc import process_pdf, process_bytes, process_folder, PipelineConfig, Document, PdfDocError
@@ -62,6 +62,32 @@ doc = process_pdf("docs/scan.pdf", cfg)
 
 То же через окружение для `PipelineConfig.from_env()`: `PDFDOC_OCR_ENGINE=paddle`, `PDFDOC_PADDLE_DEVICE=gpu:1`.
 Остальные параметры `paddle_*` (модели, пороги детекции, словарная правка) описаны в `pdfdoc/config.py`.
+
+Если GPU занят другими процессами и памяти на детекцию целой страницы не хватает, страница
+детектируется горизонтальными полосами с перекрытием (3 → 6 → 12, в лог пишется предупреждение);
+после первой нехватки памяти полосы используются сразу. На CPU oneDNN отключён: с ним
+paddlepaddle 3.4 падает на моделях PP-OCRv5.
+
+## OCR сканов мультимодальной LLM
+
+Сканы читает модель с поддержкой изображений через OpenAI-совместимый API (vLLM и т. п.).
+Сетка таблиц, поворот на малый угол, абзацы и классификация — свои, модель получает вырезки
+отдельных ячеек и абзацев (параллельно) и определяет поворот страницы на 90/180/270.
+Уверенность — средняя вероятность токенов ответа (если сервер отдаёт `logprobs`).
+
+```python
+cfg = PipelineConfig(ocr_engine="vlm", vlm_base_url="http://host:port/v1")   # модель — первая на сервере
+cfg = PipelineConfig(ocr_engine="vlm", vlm_base_url="http://host:port/v1",
+                     vlm_model="имя-модели", vlm_api_key="...")
+doc = process_pdf("docs/scan.pdf", cfg)
+```
+
+Окружение: `PDFDOC_OCR_ENGINE=vlm`, `PDFDOC_VLM_BASE_URL`, `PDFDOC_VLM_MODEL`, `PDFDOC_VLM_API_KEY`.
+Нагрузка на сервер: `vlm_concurrency` (запросов одновременно на процесс, 16) и `vlm_max_rps`
+(запросов в секунду, 0 — без ограничения); `process_folder` умножает нагрузку на число процессов.
+Если сервер перестал отвечать (перезапуск), запросы ждут его до `vlm_server_wait_s` (600 с), затем
+`VlmNotAvailableError`. Фрагменты, на которые модель так и не ответила, остаются пустыми, а в
+`doc.warnings` пишется, сколько их. Прокси из окружения не используется (`vlm_use_env_proxy`).
 
 ## Работа с `doc`
 
@@ -118,6 +144,6 @@ try:
     doc = process_pdf(path)
 except PdfOpenError:                 # битый / зашифрованный / не PDF
     ...
-except OcrEngineNotAvailableError:   # для скана нет Tesseract (или языка rus) / PaddleOCR
+except OcrEngineNotAvailableError:   # для скана нет Tesseract (или языка rus) / PaddleOCR / сервера модели
     ...
 ```

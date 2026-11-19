@@ -477,11 +477,42 @@ def _to_bgr(img: np.ndarray) -> np.ndarray:
     return img
 
 
+def _runs_on_cpu(device: Optional[str]) -> bool:
+    if device:
+        return device.lower().startswith("cpu")
+    try:
+        import paddle
+
+        return not (paddle.device.is_compiled_with_cuda() and paddle.device.cuda.device_count() > 0)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+DET_MAX_BANDS = 12
+
+
+def _is_oom(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    msg = str(exc)
+    return "ResourceExhausted" in msg or "out of memory" in msg.lower()
+
+
+def _free_gpu_cache() -> None:
+    try:
+        import paddle
+
+        paddle.device.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class PaddleEngine:
     """Один экземпляр на документ (модели загружаются один раз на процесс)."""
 
     _models: dict[tuple, dict] = {}
     _init_lock = threading.Lock()
+    _det_bands = 1  # >1 — видеопамяти не хватило на детекцию целой страницы
 
     def __init__(self, cfg: PipelineConfig):
         self.cfg = cfg
@@ -514,6 +545,9 @@ class PaddleEngine:
                 f"и paddleocr (см. REQUIREMENTS.md). Ошибка импорта: {exc}"
             ) from exc
         common = {"device": cfg.paddle_device} if cfg.paddle_device else {}
+        if _runs_on_cpu(cfg.paddle_device):
+            # paddle 3.x с oneDNN падает на этих моделях (ConvertPirAttribute2RuntimeAttribute)
+            common["enable_mkldnn"] = False
         try:
             det = TextDetection(
                 model_name=cfg.paddle_det_model,
@@ -571,6 +605,41 @@ class PaddleEngine:
         return boxes
 
     def _detect(self, bgr: np.ndarray, **kw) -> list[DetBox]:
+        """Детекция; если видеопамяти не хватило на всю страницу (карта занята другими
+        процессами) — по горизонтальным полосам. После первой нехватки полосы
+        используются сразу: на этой карте больше памяти уже не станет."""
+        bands = PaddleEngine._det_bands
+        while True:
+            try:
+                if bands <= 1:
+                    return self._detect_once(bgr, **kw)
+                return self._detect_banded(bgr, bands, **kw)
+            except (MemoryError, RuntimeError) as exc:
+                if not _is_oom(exc) or bands >= DET_MAX_BANDS:
+                    raise
+                bands = max(3, bands * 2)
+                _free_gpu_cache()
+                if bands > PaddleEngine._det_bands:
+                    log.warning("paddle: not enough GPU memory for text detection, using %d horizontal bands", bands)
+                    PaddleEngine._det_bands = bands
+
+    def _detect_banded(self, bgr: np.ndarray, bands: int, **kw) -> list[DetBox]:
+        """Полосы с перекрытием; рамка берётся из той полосы, в «ядро» которой попал её
+        центр. Перекрытие больше половины высоты любой строки, поэтому такая строка
+        в своей полосе целиком."""
+        h = bgr.shape[0]
+        overlap = max(96, h // 20)
+        edges = [round(h * i / bands) for i in range(bands + 1)]
+        out: list[DetBox] = []
+        for c0, c1 in zip(edges, edges[1:]):
+            y0, y1 = max(0, c0 - overlap), min(h, c1 + overlap)
+            for b in self._detect_once(bgr[y0:y1], **kw):
+                b = DetBox(b.x0, b.y0 + y0, b.x1, b.y1 + y0, b.score)
+                if c0 <= (b.y0 + b.y1) / 2 < c1:
+                    out.append(b)
+        return out
+
+    def _detect_once(self, bgr: np.ndarray, **kw) -> list[DetBox]:
         with self._lock:
             res = self._m["det"].predict(bgr, max_side_limit=self.cfg.paddle_det_max_side, **kw)[0]
         out = []

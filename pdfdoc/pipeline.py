@@ -49,8 +49,13 @@ def json_path_for(pdf_path: PathLike, config: Optional[PipelineConfig] = None) -
 
 
 def pipeline_version(cfg: PipelineConfig) -> str:
-    """Версия в JSON: у PaddleOCR-движка с суффиксом, чтобы кэш не путал движки."""
-    return __version__ if cfg.ocr_engine == "tesseract" else f"{__version__}+{cfg.ocr_engine}"
+    """Версия в JSON: у движков, кроме Tesseract, с суффиксом, чтобы кэш не путал движки
+    (у VLM — и модели)."""
+    if cfg.ocr_engine == "tesseract":
+        return __version__
+    if cfg.ocr_engine == "vlm":
+        return f"{__version__}+vlm:{cfg.vlm_model or 'auto'}"
+    return f"{__version__}+{cfg.ocr_engine}"
 
 
 def _load_cached(json_path: Path, file_hash: str, cfg: PipelineConfig) -> Optional[Document]:
@@ -70,6 +75,10 @@ def _make_engine(cfg: PipelineConfig):
         from pdfdoc.ocr.paddle_engine import PaddleEngine
 
         return PaddleEngine(cfg)
+    if cfg.ocr_engine == "vlm":
+        from pdfdoc.ocr.vlm_engine import VlmEngine
+
+        return VlmEngine(cfg)
     from pdfdoc.ocr.engine import Tesseract
 
     return Tesseract(cfg)
@@ -175,6 +184,10 @@ def _process_page(
         from pdfdoc.ocr.paddle_page import ocr_page_paddle
 
         res = ocr_page_paddle(page, cfg, engine_box["engine"])
+    elif cfg.ocr_engine == "vlm":
+        from pdfdoc.ocr.vlm_page import ocr_page_vlm
+
+        res = ocr_page_vlm(page, cfg, engine_box["engine"])
     else:
         from pdfdoc.ocr.page import ocr_page
 
@@ -407,7 +420,8 @@ def process_folder(
     """Обработать все PDF в папке (или список файлов), JSON — рядом с каждым PDF.
 
     workers — число процессов (по умолчанию: число ядер, но не больше файлов;
-    для ocr_engine="paddle" — 2: каждый процесс держит свои модели на GPU).
+    для ocr_engine="paddle" — 2: каждый процесс держит свои модели на GPU; для "vlm" —
+    не больше 4: распознаёт сервер, процессы только готовят вырезки).
     Внутри процесса Tesseract вызывается в 1 поток, чтобы не было переподписки ядер.
     Ошибка в одном файле не останавливает пачку: она попадёт в отчёт.
 
@@ -424,7 +438,8 @@ def process_folder(
     if not files:
         return report
     paddle = cfg.ocr_engine == "paddle"
-    n = workers or (2 if paddle else os.cpu_count()) or 1
+    default_n = 2 if paddle else min(4, os.cpu_count() or 1) if cfg.ocr_engine == "vlm" else os.cpu_count()
+    n = workers or default_n or 1
     n = max(1, min(n, len(files)))
     cfg_dict = cfg.model_dump()
     cfg_dict["save_json"] = True

@@ -10,7 +10,7 @@ class PdfOpenError(PdfDocError):
 
 
 class OcrEngineNotAvailableError(PdfDocError):
-    """Нужен OCR, но выбранный движок (Tesseract или PaddleOCR) не установлен.
+    """Нужен OCR, но выбранный движок (Tesseract, PaddleOCR, сервер VLM) недоступен.
 
     Не перехватывается внутри пайплайна: без OCR результат по сканам был бы
     пустым, а причина — скрытой.
@@ -23,3 +23,7 @@ class TesseractNotAvailableError(OcrEngineNotAvailableError):
 
 class PaddleNotAvailableError(OcrEngineNotAvailableError):
     """PaddlePaddle / PaddleOCR не установлены или модели не загрузились."""
+
+
+class VlmNotAvailableError(OcrEngineNotAvailableError):
+    """Сервер мультимодальной модели не задан, недоступен или не обслуживает нужную модель."""
