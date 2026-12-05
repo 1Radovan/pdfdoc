@@ -56,6 +56,7 @@ _EMPTY_RE = re.compile(r"^[\s\W_]*пусто[\s\W_]*$", re.IGNORECASE)
 _FENCE_RE = re.compile(r"^```[\w-]*\n?|\n?```$")
 _ORIENT_RE = re.compile(r"\b(0|90|180|270)\b")
 ORIENT_SIDE = 1280  # px длинной стороны страницы для вопроса о повороте
+MAX_IMAGE_BYTES = 600_000  # больше — JPEG/уменьшение, чтобы base64 уложился в лимит прокси (~1 МБ)
 
 
 @dataclass
@@ -92,7 +93,19 @@ def _png_data_url(img: np.ndarray) -> str:
     ok, png = cv2.imencode(".png", img)
     if not ok:
         raise ValueError("cannot encode image")
-    return "data:image/png;base64," + base64.b64encode(png.tobytes()).decode("ascii")
+    if len(png) <= MAX_IMAGE_BYTES:
+        return "data:image/png;base64," + base64.b64encode(png.tobytes()).decode("ascii")
+    # прокси перед моделью ограничивает размер запроса (nginx client_max_body_size):
+    # крупные вырезки сканов отправляются в JPEG, при необходимости уменьшенными
+    scale = 1.0
+    while True:
+        im = img if scale == 1.0 else cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        ok, jpg = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if not ok:
+            raise ValueError("cannot encode image")
+        if len(jpg) <= MAX_IMAGE_BYTES or scale < 0.3:
+            return "data:image/jpeg;base64," + base64.b64encode(jpg.tobytes()).decode("ascii")
+        scale *= 0.75
 
 
 def max_tokens_for(img: np.ndarray, dpi: int, cap: int) -> int:
@@ -102,6 +115,30 @@ def max_tokens_for(img: np.ndarray, dpi: int, cap: int) -> int:
     lines = max(1.0, h / (0.08 * dpi))
     chars = max(1.0, w / (0.03 * dpi)) * lines
     return int(min(cap, 48 + chars))
+
+
+# предохранитель: после серии отказов подряд сервер считается недоступным, запросы не отправляются
+_BREAKER_STREAK = 6
+_BREAKER_PAUSE = 30.0
+_breaker = {"streak": 0, "open_until": 0.0}
+_breaker_lock = threading.Lock()
+
+
+def _breaker_open() -> bool:
+    return time.time() < _breaker["open_until"]
+
+
+def _breaker_record(ok: bool) -> None:
+    with _breaker_lock:
+        if ok:
+            _breaker["streak"] = 0
+            return
+        _breaker["streak"] += 1
+        if _breaker["streak"] >= _BREAKER_STREAK:
+            if not _breaker_open():
+                log.warning("vlm: %d failed requests in a row, pausing requests for %.0f s",
+                            _breaker["streak"], _BREAKER_PAUSE)
+            _breaker["open_until"] = time.time() + _BREAKER_PAUSE
 
 
 class VlmEngine:
@@ -185,11 +222,14 @@ class VlmEngine:
         last: Optional[Exception] = None
         attempt = 0
         while attempt <= self.cfg.vlm_retries:
+            if _breaker_open():
+                return VlmResult("", None, failed=True)
             self._throttle()
             try:
                 resp = self._request("/chat/completions", body)
                 choice = resp["choices"][0]
                 text = _clean_answer(choice.get("message", {}).get("content"))
+                _breaker_record(True)
                 return VlmResult(text, _confidence(choice), truncated=choice.get("finish_reason") == "length")
             except urllib.error.HTTPError as e:
                 detail = e.read()[:300].decode("utf-8", "replace")
@@ -210,6 +250,7 @@ class VlmEngine:
             attempt += 1
             time.sleep(min(10.0, 1.5 ** attempt))
         log.warning("vlm: request failed after %d attempts: %s", self.cfg.vlm_retries + 1, last)
+        _breaker_record(False)
         return VlmResult("", None, failed=True)
 
     def _throttle(self) -> None:
